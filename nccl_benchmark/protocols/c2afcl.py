@@ -41,6 +41,9 @@ class C2AFCLAPI:
                             for _ in range(args.client_num_in_total)]
         self.dispatch_counts = [[0] * args.num_tasks for _ in range(args.client_num_in_total)]
         self.accepted_counts = [[0] * args.num_tasks for _ in range(args.client_num_in_total)]
+        self.received_counts = [[0] * args.num_tasks for _ in range(args.client_num_in_total)]
+        self.dropped_counts = [[0] * args.num_tasks for _ in range(args.client_num_in_total)]
+        self.staleness_hist = [{} for _ in range(args.num_tasks)]  # task -> {staleness: uploads received}
         self.memory = {k: [] for k in range(args.client_num_in_total)}
         self.memory_seen = {k: set() for k in range(args.client_num_in_total)}
         self.memory_rng = {k: random.Random(args.seed + k + 1) for k in range(args.client_num_in_total)}
@@ -134,7 +137,10 @@ class C2AFCLAPI:
             raise ValueError('Downloaded version cannot exceed the current server version')
         info = {'accepted': False, 'staleness': staleness, 'arrival_version': self.version,
                 'version': self.version, 'aggregated': False}
+        self.received_counts[client_id][task_id] += 1
+        self.staleness_hist[task_id][staleness] = self.staleness_hist[task_id].get(staleness, 0) + 1
         if staleness > self.args.max_staleness:
+            self.dropped_counts[client_id][task_id] += 1
             return info
         if raw_update.shape != (self.parameter_count,) or not torch.isfinite(raw_update).all():
             raise ValueError('Raw update has an invalid shape or nonfinite values')
@@ -317,6 +323,22 @@ class C2AFCLAPI:
                 for task, count in enumerate(row) if not count],
         }
         (output / 'data_coverage.json').write_text(json.dumps(coverage, indent=2) + '\n')
+        per_task = []
+        for task in range(self.args.num_tasks):
+            received = sum(row[task] for row in self.received_counts)
+            dropped = sum(row[task] for row in self.dropped_counts)
+            per_task.append({'task': task, 'received': received, 'dropped': dropped,
+                             'dropped_fraction': dropped / received if received else None})
+        received = sum(row['received'] for row in per_task)
+        dropped = sum(row['dropped'] for row in per_task)
+        drops = {'max_staleness_versions': self.args.max_staleness, 'received': received, 'dropped': dropped,
+                 'dropped_fraction': dropped / received if received else None, 'per_task': per_task,
+                 'received_per_client_task': self.received_counts, 'dropped_per_client_task': self.dropped_counts,
+                 'staleness_histogram_per_task': [{str(k): v for k, v in sorted(h.items())}
+                                                  for h in self.staleness_hist]}
+        (output / 'staleness_drops.json').write_text(json.dumps(drops, allow_nan=False) + '\n')
+        logging.info('Staleness drops (>%d versions): %d of %d received uploads', self.args.max_staleness,
+                     dropped, received)
         telescoping = {f'{client}:{task}': {
             'client': client, 'task': task, 'accepted_uploads': len(rec['raw_norm']),
             'projected_uploads': int(sum(rec['projected'])),
