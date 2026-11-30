@@ -75,6 +75,8 @@ def _calibration_arguments(parser):
     parser.add_argument('--subspace_dim', type=int, default=0, help='SVD rank cap; 0 retains all nonzero directions')
     parser.add_argument('--memory_size', type=int, default=300, help='Real replay samples per client (C2AFCL)')
     parser.add_argument('--lr_end_factor', type=float, default=0.01)
+    parser.add_argument('--telescope_clients', type=int, default=-1,
+                        help='Keep running upload sums (telescoping check) for clients below this id; -1 = all')
     parser.add_argument('--no_intra', action='store_true', help='Disable intra-client calibration (C2AFCL)')
     parser.add_argument('--no_inter', action='store_true', help='Disable inter-task projection (C2AFCL)')
 

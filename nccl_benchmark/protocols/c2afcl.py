@@ -31,6 +31,8 @@ class C2AFCLAPI:
         self.update_cache = {}  # (client_id, task_id) -> raw update
         self.task_sums, self.task_counts = {}, {}
         self.task_buffers = {}
+        # Telescoping hook: running sums of uploads per (client, task), plus per-upload records.
+        self.cum_upload, self.cum_safe, self.tele = {}, {}, {}
         self.seen_tasks, self.best_accuracy = set(), {}
         self.history, self.events = [], []
         self.rng = random.Random(args.seed)
@@ -83,7 +85,35 @@ class C2AFCLAPI:
         self.update_cache[(client_id, task_id)] = raw_update.clone()
         info = {'rank': rank, 'raw_norm': float(raw_update.double().norm()),
                 'delta_norm': float(delta.double().norm()), 'safe_norm': float(safe.double().norm())}
+        info.update(self._telescoping_record(client_id, task_id, raw_update, delta, safe, rank, info))
         return safe, info
+
+    def _telescoping_record(self, client_id, task_id, raw_update, delta, safe, rank, info):
+        key = (client_id, task_id)
+        projected = bool(rank > 0 and not self.args.no_inter)
+        record = self.tele.setdefault(key, {'raw_norm': [], 'upload_norm': [], 'safe_norm': [],
+                                            'projected': [], 'cum_upload_norm': [], 'cum_safe_norm': [],
+                                            'cum_upload_minus_last_raw_norm': []})
+        record['raw_norm'].append(info['raw_norm'])
+        record['upload_norm'].append(info['delta_norm'])
+        record['safe_norm'].append(info['safe_norm'])
+        record['projected'].append(projected)
+        out = {'upload_index': len(record['raw_norm']), 'projected': projected}
+        limit = self.args.telescope_clients
+        if limit < 0 or client_id < limit:
+            for sums, vector in ((self.cum_upload, delta), (self.cum_safe, safe)):
+                if key in sums:
+                    sums[key].add_(vector)
+                else:
+                    sums[key] = vector.clone()
+            record['cum_upload_norm'].append(float(self.cum_upload[key].double().norm()))
+            record['cum_safe_norm'].append(float(self.cum_safe[key].double().norm()))
+            record['cum_upload_minus_last_raw_norm'].append(
+                float((self.cum_upload[key] - raw_update).double().norm()))
+            out.update(cum_upload_norm=record['cum_upload_norm'][-1],
+                       cum_safe_norm=record['cum_safe_norm'][-1],
+                       cum_upload_minus_last_raw_norm=record['cum_upload_minus_last_raw_norm'][-1])
+        return out
 
     def _aggregate(self, task_id):
         # Eq. (6): normalize by the total number of clients.
@@ -287,6 +317,17 @@ class C2AFCLAPI:
                 for task, count in enumerate(row) if not count],
         }
         (output / 'data_coverage.json').write_text(json.dumps(coverage, indent=2) + '\n')
+        telescoping = {f'{client}:{task}': {
+            'client': client, 'task': task, 'accepted_uploads': len(rec['raw_norm']),
+            'projected_uploads': int(sum(rec['projected'])),
+            'last_raw_norm': rec['raw_norm'][-1],
+            'sum_of_upload_norms': float(sum(rec['upload_norm'])),
+            'final_cum_upload_norm': rec['cum_upload_norm'][-1] if rec['cum_upload_norm'] else None,
+            'final_cum_safe_norm': rec['cum_safe_norm'][-1] if rec['cum_safe_norm'] else None,
+            'final_cum_upload_minus_last_raw_norm':
+                rec['cum_upload_minus_last_raw_norm'][-1] if rec['cum_upload_minus_last_raw_norm'] else None,
+            **rec} for (client, task), rec in sorted(self.tele.items())}
+        (output / 'telescoping.json').write_text(json.dumps(telescoping, allow_nan=False) + '\n')
         # Model export excludes scheduler state and calibration caches.
         torch.save({'model': self.w_global, 'args': vars(self.args),
                     'task_classes': self.task_classes, 'task_domains': self.task_domains,
