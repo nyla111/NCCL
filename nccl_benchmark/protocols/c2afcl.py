@@ -3,6 +3,7 @@ import csv
 import json
 import logging
 import random
+import time
 from pathlib import Path
 
 import torch
@@ -33,6 +34,7 @@ class C2AFCLAPI:
         self.task_buffers = {}
         # Telescoping hook: running sums of uploads per (client, task), plus per-upload records.
         self.cum_upload, self.cum_safe, self.tele = {}, {}, {}
+        self.timing = {'eval_s': 0.0, 'eval_calls': 0, 'train_s': 0.0, 'train_jobs': 0, 'receive_s': 0.0}
         self.seen_tasks, self.best_accuracy, self.best_accuracy_unmasked = set(), {}, {}
         self.history, self.events = [], []
         self.rng = random.Random(args.seed)
@@ -218,6 +220,7 @@ class C2AFCLAPI:
                 100.0 * unmasked_correct / max(1, unmasked_total))
 
     def _evaluate(self, round_idx):
+        started = time.perf_counter()
         self.model_trainer.set_model_params(self.w_global)
         seen = self._released_tasks(round_idx)
         allowed = sorted({label for t in seen for label in self.task_classes[t]})
@@ -244,11 +247,14 @@ class C2AFCLAPI:
         logging.info('Round=%d version=%d released_tasks=%s AC=%s FS=%.2f AC_unmasked=%s FS_unmasked=%.2f',
                      round_idx, self.version, seen, 'N/A' if ac is None else f'{ac:.2f}', fs,
                      'N/A' if ac_unmasked is None else f'{ac_unmasked:.2f}', fs_unmasked)
+        self.timing['eval_s'] += time.perf_counter() - started
+        self.timing['eval_calls'] += 1
 
     def train(self):
         # Scheduling rounds and server versions are distinct.
         total_rounds = max(arrivals[-1] for arrivals in self.task_arrival) + self.args.comm_round
         pending, job_id, round_idx = [], 0, 0
+        run_started = time.perf_counter()
         initial_lr = self.args.lr
         pool = None
         if self.args.gpus:
@@ -263,11 +269,15 @@ class C2AFCLAPI:
                              key=lambda item: (item['due'], item['job_id']))
                 for item in due:
                     if 'future' in item:
+                        started = time.perf_counter()
                         local = item.pop('future').result()
+                        self.timing['train_s'] += time.perf_counter() - started  # time blocked on workers
                         item['raw'] = self._flatten(local) - item.pop('downloaded')
                         item['buffers'] = {k: v for k, v in local.items() if k not in self.parameter_names}
+                    started = time.perf_counter()
                     info = self._receive_update(item['client'], item['task'], item['raw'],
                                                 item['buffers'], item['base_version'])
+                    self.timing['receive_s'] += time.perf_counter() - started
                     event = {'round': round_idx, 'client': item['client'], 'task': item['task'],
                              'job_id': item['job_id'], 'base_version': item['base_version'],
                              'dispatch_round': item['dispatch_round'],
@@ -304,10 +314,13 @@ class C2AFCLAPI:
                             item['future'] = pool.submit({'client': client_id, 'indices': indices,
                                                          'weights': snapshot, 'seed': seed, 'lr': self.args.lr})
                         else:
+                            started = time.perf_counter()
                             local = self._train_one_client(client_id, indices, snapshot, seed)
+                            self.timing['train_s'] += time.perf_counter() - started
                             item['raw'] = self._flatten(local) - self._flatten(snapshot)
                             item['buffers'] = {k: v for k, v in local.items() if k not in self.parameter_names}
                         pending.append(item)
+                        self.timing['train_jobs'] += 1
                         self.dispatch_counts[client_id][task_id] += 1
                         job_id += 1
 
@@ -325,6 +338,7 @@ class C2AFCLAPI:
             if pool:
                 pool.close()
             self.args.lr = initial_lr
+        self.timing['wall_s'] = time.perf_counter() - run_started
         self.model_trainer.set_model_params(self.w_global)
         self._save_results(output)
 
@@ -352,6 +366,7 @@ class C2AFCLAPI:
                 for task, count in enumerate(row) if not count],
         }
         (output / 'data_coverage.json').write_text(json.dumps(coverage, indent=2) + '\n')
+        (output / 'timing.json').write_text(json.dumps(self.timing, indent=2) + '\n')
         per_task = []
         for task in range(self.args.num_tasks):
             received = sum(row[task] for row in self.received_counts)
