@@ -33,7 +33,7 @@ class C2AFCLAPI:
         self.task_buffers = {}
         # Telescoping hook: running sums of uploads per (client, task), plus per-upload records.
         self.cum_upload, self.cum_safe, self.tele = {}, {}, {}
-        self.seen_tasks, self.best_accuracy = set(), {}
+        self.seen_tasks, self.best_accuracy, self.best_accuracy_unmasked = set(), {}, {}
         self.history, self.events = [], []
         self.rng = random.Random(args.seed)
         self.task_arrival = [[0] + [t * args.comm_round + self.rng.randint(0, args.task_delay)
@@ -194,27 +194,56 @@ class C2AFCLAPI:
         return [task for task in range(self.args.num_tasks)
                 if any(arrivals[task] <= round_idx for arrivals in self.task_arrival)]
 
+    def _evaluate_task(self, loader, allowed):
+        """One forward pass per batch: accuracy over released-task classes (masked) and over all outputs."""
+        model = self.model_trainer.model.to(self.device)
+        model.eval()
+        classes = torch.as_tensor(allowed, dtype=torch.long, device=self.device)
+        masked_correct = masked_total = unmasked_correct = unmasked_total = 0
+        with torch.no_grad():
+            for images, targets in loader:
+                images = images.to(self.device)
+                targets = targets.to(self.device, dtype=torch.long)
+                logits = model(images)
+                unmasked_correct += logits.argmax(dim=1).eq(targets).sum().item()
+                unmasked_total += targets.size(0)
+                matches = targets[:, None].eq(classes[None, :])
+                keep = matches.any(dim=1)
+                if keep.any():
+                    masked_logits = logits[keep].index_select(1, classes)
+                    masked_targets = matches[keep].long().argmax(dim=1)
+                    masked_correct += masked_logits.argmax(dim=1).eq(masked_targets).sum().item()
+                    masked_total += masked_targets.size(0)
+        return (100.0 * masked_correct / max(1, masked_total),
+                100.0 * unmasked_correct / max(1, unmasked_total))
+
     def _evaluate(self, round_idx):
         self.model_trainer.set_model_params(self.w_global)
         seen = self._released_tasks(round_idx)
         allowed = sorted({label for t in seen for label in self.task_classes[t]})
-        accuracy = {}
+        accuracy, accuracy_unmasked = {}, {}
         for task in seen:
-            metrics = self.model_trainer.test(self.test_tasks[task], self.device, self.args,
-                                               allowed_classes=allowed)
-            accuracy[task] = 100.0 * metrics['test_correct'] / max(1, metrics['test_total'])
+            accuracy[task], accuracy_unmasked[task] = self._evaluate_task(self.test_tasks[task], allowed)
         ac = sum(accuracy.values()) / len(seen) if seen else None
+        ac_unmasked = sum(accuracy_unmasked.values()) / len(seen) if seen else None
         old = seen[:-1]
         fs = sum(max(0.0, self.best_accuracy.get(t, accuracy[t]) - accuracy[t])
                  for t in old) / len(old) if old else 0.0
+        fs_unmasked = sum(max(0.0, self.best_accuracy_unmasked.get(t, accuracy_unmasked[t]) - accuracy_unmasked[t])
+                          for t in old) / len(old) if old else 0.0
         for task, value in accuracy.items():
             self.best_accuracy[task] = max(self.best_accuracy.get(task, value), value)
+        for task, value in accuracy_unmasked.items():
+            self.best_accuracy_unmasked[task] = max(self.best_accuracy_unmasked.get(task, value), value)
         row = {'round': round_idx, 'version': self.version, 'AC': ac, 'FS': fs,
+               'AC_unmasked': ac_unmasked, 'FS_unmasked': fs_unmasked,
                'released_tasks': len(seen), 'tasks_with_updates': len(self.seen_tasks)}
         row.update({f'task_{t}': accuracy.get(t) for t in range(self.args.num_tasks)})
+        row.update({f'task_{t}_unmasked': accuracy_unmasked.get(t) for t in range(self.args.num_tasks)})
         self.history.append(row)
-        logging.info('Round=%d version=%d released_tasks=%s AC=%s FS=%.2f', round_idx, self.version,
-                     seen, 'N/A' if ac is None else f'{ac:.2f}', fs)
+        logging.info('Round=%d version=%d released_tasks=%s AC=%s FS=%.2f AC_unmasked=%s FS_unmasked=%.2f',
+                     round_idx, self.version, seen, 'N/A' if ac is None else f'{ac:.2f}', fs,
+                     'N/A' if ac_unmasked is None else f'{ac_unmasked:.2f}', fs_unmasked)
 
     def train(self):
         # Scheduling rounds and server versions are distinct.
