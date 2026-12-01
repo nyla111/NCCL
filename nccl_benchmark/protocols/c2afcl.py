@@ -270,8 +270,9 @@ class C2AFCLAPI:
                 for item in due:
                     if 'future' in item:
                         started = time.perf_counter()
-                        local = item.pop('future').result()
+                        local, worker_seconds = item.pop('future').result()
                         self.timing['train_s'] += time.perf_counter() - started  # time blocked on workers
+                        self.timing['worker_train_s'] = self.timing.get('worker_train_s', 0.0) + worker_seconds
                         item['raw'] = self._flatten(local) - item.pop('downloaded')
                         item['buffers'] = {k: v for k, v in local.items() if k not in self.parameter_names}
                     started = time.perf_counter()

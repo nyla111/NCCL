@@ -1,5 +1,6 @@
 import copy
 import multiprocessing as mp
+import time
 from concurrent.futures import ProcessPoolExecutor
 
 import torch
@@ -29,7 +30,11 @@ def _train(job):
                         generator=torch.Generator().manual_seed(job['seed']), num_workers=0)
     client = Client(job['client'], loader, None, len(job['indices']), args,
                     _worker['device'], _worker['trainer'])
-    return client.train(job['weights'])
+    started = time.perf_counter()
+    weights = client.train(job['weights'])
+    if str(_worker['device']).startswith('cuda'):
+        torch.cuda.synchronize(_worker['device'])
+    return weights, time.perf_counter() - started  # worker-side training seconds, for the timing log
 
 
 class ParallelClients:
