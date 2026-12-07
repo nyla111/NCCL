@@ -273,6 +273,7 @@ class C2AFCLAPI:
                         local, worker_seconds = item.pop('future').result()
                         self.timing['train_s'] += time.perf_counter() - started  # time blocked on workers
                         self.timing['worker_train_s'] = self.timing.get('worker_train_s', 0.0) + worker_seconds
+                        self.timing['worker_train_jobs'] = self.timing.get('worker_train_jobs', 0) + 1
                         item['raw'] = self._flatten(local) - item.pop('downloaded')
                         item['buffers'] = {k: v for k, v in local.items() if k not in self.parameter_names}
                     started = time.perf_counter()
@@ -331,6 +332,9 @@ class C2AFCLAPI:
                         self._aggregate(task_id)
                 if round_idx % self.args.eval_every == 0 or finished:
                     self._evaluate(round_idx)
+                    # progress copy of the timing log, readable while the run is going
+                    (output / 'timing.json').write_text(json.dumps(dict(
+                        self.timing, round=round_idx, wall_s=time.perf_counter() - run_started), indent=2) + '\n')
                 round_idx += 1
                 if finished:
                     break
